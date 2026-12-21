@@ -14,6 +14,10 @@ if __name__ == "__main__":
         from update import ensure_ca_bundle, maybe_update
     ensure_ca_bundle()
     maybe_update()
+    print("Initializing...")
+    from core.core import main
+    main()
+    sys.exit(0)
 else:
     try:
         from .update import ensure_ca_bundle
@@ -36,7 +40,9 @@ try:
 except ImportError:
     from ocr_parse import paddle_texts as _paddle_texts
 
+import logging
 import obsws_python as obsws
+from obsws_python.error import OBSSDKRequestError
 from datetime import datetime
 import requests
 import traceback
@@ -56,22 +62,12 @@ try:
 except ImportError:
     import broadcast
     import dialog
-import routines
 from typing import Callable, Dict, List, Optional
 from PIL import Image, ImageFile
 import configparser
 import time
 
 
-if __name__ == "__main__":
-    print("Initializing...")
-    from routines import client_name
-    try:
-        from build_info import __version__  # type: ignore
-    except Exception:
-        __version__ = "DEV"
-    print(f"Welcome to {client_name.upper()} - build: {__version__}")
-    from routines import payload
 ImageFile.LOAD_TRUNCATED_IMAGES = True
 
 config = configparser.ConfigParser()
@@ -90,7 +86,12 @@ _OCR_SAMPLE_CAP = 20000
 refresh_rate = config.getfloat('settings', 'refresh_rate')
 capture_mode = config.get('settings', 'capture_mode')
 executable_title = config.get('settings', 'executable_title', fallback="")
+logging.getLogger("obsws_python").setLevel(logging.CRITICAL)
+OBS_TIMEOUT_S = 5
+OBS_STATE_GRACE_S = 10.0
 obs = None
+_obs_down_since = None
+_window_missing = False
 base_height = 1080
 base_width = 1920
 _log_buffer: List[str] = []
@@ -159,58 +160,79 @@ def print_with_time(*args, debug_only=False, with_time=True, **kwargs):
         _log_buffer.append(line)
 
 
-def capture_screen(payload):
+def _drop_obs():
     global obs
-    if capture_mode == 'obs':
+    client, obs = obs, None
+    if client is not None:
         try:
-            if not obs:
-                obs = obsws.ReqClient(
-                    host=config.get('obs', 'host', fallback='localhost'),
-                    port=config.get('obs', 'port', fallback=4455),
-                    password=config.get('obs', 'password', fallback='')
-                )
+            client.disconnect()
         except Exception:
-            print_with_time("Could not connect to OBS. Retrying...")
+            pass
+
+
+def _note_obs_failure(payload, message):
+    global _obs_down_since
+    now = time.monotonic()
+    if _obs_down_since is None:
+        _obs_down_since = now
+        print_with_time(message)
+    elif now - _obs_down_since >= OBS_STATE_GRACE_S:
+        payload['state'] = None
+
+
+def _capture_obs(payload):
+    global obs, _obs_down_since
+    if obs is None:
+        try:
+            obs = obsws.ReqClient(
+                host=config.get('obs', 'host', fallback='localhost'),
+                port=config.get('obs', 'port', fallback=4455),
+                password=config.get('obs', 'password', fallback=''),
+                timeout=OBS_TIMEOUT_S,
+            )
+        except Exception:
+            _note_obs_failure(payload, "Could not connect to OBS. Retrying...")
+            return None
+    try:
+        response = obs.get_source_screenshot(
+            name=config.get('obs', 'source_title', fallback=""),
+            img_format="webp",
+            width=config.getint('obs', 'width', fallback=1920),
+            height=config.getint('obs', 'height', fallback=1080),
+            quality=95
+        )
+        img_str = response.image_data.split("base64,", 1)[-1]
+        img = Image.open(BytesIO(base64.b64decode(img_str)))
+    except Exception as e:
+        if not isinstance(e, OBSSDKRequestError):
+            _drop_obs()
+        _note_obs_failure(payload, f"Error capturing screen from OBS: {e}. Retrying...")
+        return None
+    if _obs_down_since is not None:
+        _obs_down_since = None
+        print_with_time("OBS capture is working again.")
+    return img
+
+
+def capture_screen(payload):
+    global _window_missing
+    if capture_mode == 'obs':
+        img = _capture_obs(payload)
+        if img is None:
+            return None, 1.0, 1.0
+    elif capture_mode == 'game':
+        windows = gw.getWindowsWithTitle(executable_title)
+        if not windows:
+            if not _window_missing:
+                print_with_time(
+                    f"Executable {executable_title} not found. Ensure it is running and visible.")
+            _window_missing = True
             payload['state'] = None
             return None, 1.0, 1.0
-        while True:
-            try:
-                response = obs.get_source_screenshot(
-                    name=config.get('obs', 'source_title', fallback=""),
-                    img_format="webp",
-                    width=config.getint('obs', 'width', fallback=1920),
-                    height=config.getint('obs', 'height', fallback=1080),
-                    quality=95
-                )
-                prefix = "base64,"
-                idx = response.image_data.find(prefix)
-                img_str = (
-                    response.image_data[idx + len(prefix):]
-                    if idx != -1
-                    else response.image_data
-                )
-                img_data = base64.b64decode(img_str)
-                img = Image.open(BytesIO(img_data))
-            except Exception as e:
-                print_with_time(f"Error capturing screen from OBS: {e}")
-                continue
-            break
-    elif capture_mode == 'game':
-        capture_attempts = 0
-        while True:
-            windows = gw.getWindowsWithTitle(executable_title)
-            if windows:
-                window = windows[0]
-                if capture_attempts > 0:
-                    print_with_time(f"Found executable {executable_title}")
-                break
-            else:
-                if capture_attempts < 1:
-                    print_with_time(
-                        f"Executable {executable_title} not found. Ensure it is running and visible.")
-                capture_attempts += 1
-                payload['state'] = None
-                continue
+        window = windows[0]
+        if _window_missing:
+            _window_missing = False
+            print_with_time(f"Found executable {executable_title}")
 
         # Get the window's bounding box
         # Get the window's dimensions
@@ -428,7 +450,9 @@ def run_detection_loop(
         try:
             # Capture the screen ONCE per loop
             img, scale_x, scale_y = capture_screen(payload)
-            functions = state_to_functions.get(payload.get('state'), [])
+            functions = []
+            if img is not None:
+                functions = state_to_functions.get(payload.get('state'), [])
             for func in functions:
                 if not func:
                     continue
@@ -528,17 +552,21 @@ def start_websocket_server(payload: dict):
     asyncio.run(start_server(payload))
 
 
-if __name__ == "__main__":
+def main():
     import atexit
+    import routines
+    try:
+        from build_info import __version__  # type: ignore
+    except Exception:
+        __version__ = "DEV"
+    print(f"Welcome to {routines.client_name.upper()} - build: {__version__}")
     atexit.register(flush_log)
     _ensure_log_file()
-    broadcast_thread = threading.Thread(target=broadcast.broadcast_device_info, args=(
+    threading.Thread(target=broadcast.broadcast_device_info, args=(
         routines.client_name,), daemon=True).start()
-    websocket_thread = threading.Thread(
-        target=start_websocket_server, args=(payload,), daemon=True).start()
+    threading.Thread(
+        target=start_websocket_server, args=(routines.payload,), daemon=True).start()
     print_with_time(
         "All systems go. Please head to the character or stage selection screen to start detection.")
     print_with_time(f"Session log: {_log_path}")
-    run_detection_loop(routines.states_to_functions, payload)
-    while True:
-        time.sleep(1)
+    run_detection_loop(routines.states_to_functions, routines.payload)
