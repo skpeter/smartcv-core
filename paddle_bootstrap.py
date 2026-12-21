@@ -23,6 +23,8 @@ PADDLE_VERSION = "3.2.2"
 MARKER_NAME = "smartcv-paddle.json"
 BOOTSTRAP_REV = 1
 LOCK_NAME = ".setup.lock"
+GPU_COMPUTE_MIN_WINDOWS = 7.5
+GPU_COMPUTE_BELOW = 10.0
 STALE_LOCK_SEC = 2 * 60 * 60
 
 # Stay in the freeze / site-packages — do not unpack into vendor dir.
@@ -63,12 +65,17 @@ def ensure_paddle() -> None:
     _verify(variant)
 
 
+def _gpu_build_supports(compute: float | None) -> bool:
+    if compute is None or compute >= GPU_COMPUTE_BELOW:
+        return False
+    return sys.platform != "win32" or compute >= GPU_COMPUTE_MIN_WINDOWS
+
+
 def pick_variant(gpu: GpuInfo) -> str:
     if sys.platform == "darwin":
         return "cpu"
-    if gpu.kind != "nvidia":
+    if gpu.kind != "nvidia" or not _gpu_build_supports(gpu.compute):
         return "cpu"
-    # Paddle ships cu126 wheels for driver-capable NVIDIA boxes.
     return "cu126"
 
 
@@ -142,12 +149,7 @@ def _marker_ok(pkg_dir: Path, variant: str, py_tag: str) -> bool:
         return False
     if m.get("rev") != BOOTSTRAP_REV:
         return False
-    have = m.get("variant")
-    if have == variant:
-        return True
-    if variant == "cpu" and have == "cu126":
-        return True
-    return False
+    return m.get("variant") == variant
 
 
 def _with_lock(parent: Path, fn) -> None:
@@ -193,6 +195,8 @@ def _install_if_needed(
         return
     print("SmartCV first-time setup: installing PaddlePaddle (once, large download).")
     print(f"GPU: {gpu.reason}")
+    if gpu.kind == "nvidia" and variant == "cpu":
+        print("The GPU version does not support this graphics card. OCR will use the CPU.")
     print(f"Selected: {_project_for(variant)} {PADDLE_VERSION} ({variant})")
     staging = pkg_dir.parent / "paddle.staging"
     if staging.exists():
