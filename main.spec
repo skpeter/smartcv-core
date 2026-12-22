@@ -116,6 +116,7 @@ a = Analysis(
         'packaging', 'packaging.utils', 'packaging.requirements',
         'packaging.markers', 'packaging.version',
         'gpu_detect', 'paddle_bootstrap', 'update', 'ocr_parse',
+        'ensure_config', 'required_config',
         'certifi',
         'timeit',
         'setuptools.command.easy_install',
