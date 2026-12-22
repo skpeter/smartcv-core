@@ -12,6 +12,7 @@ from pathlib import Path
 SETUP_SECTION = "settings"
 SETUP_DONE_KEY = "capture_setup_done"
 VALID_MODES = ("obs", "game")
+SECTION_PATTERN = re.compile(r"\[(.+)\]")
 
 
 def resolve_paths() -> tuple[Path, Path]:
@@ -27,7 +28,7 @@ def run_first_time_setup() -> None:
     path = config_dir / "config.ini"
     if not path.is_file():
         if not example.is_file():
-            raise SystemExit(f"Missing config file: {path}")
+            _stop(f"Missing config file: {path}")
         shutil.copyfile(example, path)
     try:
         from required_config import REQUIRED_CONFIG
@@ -41,7 +42,9 @@ def ensure_config(required: list[dict], path: Path, ask=input) -> None:
     _normalize_encoding(path)
     parser = configparser.RawConfigParser()
     parser.read(path, encoding="utf-8")
-    first_run = not parser.getboolean(SETUP_SECTION, SETUP_DONE_KEY, fallback=False)
+    first_run = _get(parser, SETUP_SECTION, SETUP_DONE_KEY).lower() != "true"
+    if first_run and _unescape_percents(path):
+        parser.read(path, encoding="utf-8")
     answered = wrote = False
 
     for item in required:
@@ -50,7 +53,8 @@ def ensure_config(required: list[dict], path: Path, ask=input) -> None:
         if when and _get(parser, when["section"], when["key"]) != when["equals"]:
             continue
         current = _get(parser, section, key)
-        if current and (item.get("ask") != "once" or not first_run):
+        usable = _is_usable(item, current)
+        if usable and (item.get("ask") != "once" or not first_run):
             continue
         if not current and item.get("default"):
             _save(parser, path, section, key, item["default"])
@@ -58,22 +62,56 @@ def ensure_config(required: list[dict], path: Path, ask=input) -> None:
         try:
             value = _ask_item(item, current, ask)
         except EOFError:
-            if current:
+            if usable:
                 continue
-            raise SystemExit(
-                f"Missing required setting: [{section}] {key}. Set it in {path} and rerun.")
+            _stop(f"Missing required setting: [{section}] {key}. Set it in {path} and rerun.")
         answered = True
         if value != current:
-            _save(parser, path, section, key, value)
+            try:
+                _save(parser, path, section, key, value)
+            except OSError as error:
+                _stop(f"Could not save your answer to {path}: {error}")
             wrote = True
 
     mode = _get(parser, "settings", "capture_mode")
     if mode not in VALID_MODES:
-        raise SystemExit(f"Unknown capture_mode: {mode!r}. Set it to obs or game in {path}.")
+        _stop(f"Unknown capture_mode: {mode!r}. Set it to obs or game in {path}.")
     if first_run and answered:
-        _save(parser, path, SETUP_SECTION, SETUP_DONE_KEY, "true")
+        try:
+            _save(parser, path, SETUP_SECTION, SETUP_DONE_KEY, "true")
+        except OSError as error:
+            print(f"Could not update {path}, so this will be asked again next time: {error}")
     if wrote:
         print(f"Saved to {path}.")
+
+
+def _stop(message: str) -> None:
+    print(message)
+    if getattr(sys, "frozen", False):
+        try:
+            input("Press Enter to close...")
+        except EOFError:
+            pass
+    raise SystemExit(1)
+
+
+def _is_usable(item: dict, value: str) -> bool:
+    if item.get("kind") == "choice":
+        return value in [choice["value"] for choice in item["choices"]]
+    return bool(value)
+
+
+def _unescape_percents(path: Path) -> bool:
+    text = _read_text(path)
+    lines = [
+        line if line.lstrip()[:1] in (";", "#") else line.replace("%%", "%")
+        for line in text.split("\n")
+    ]
+    updated = "\n".join(lines)
+    if updated == text:
+        return False
+    _write_text(path, updated)
+    return True
 
 
 def _get(parser, section: str, key: str) -> str:
@@ -119,15 +157,16 @@ def _save(parser, path: Path, section: str, key: str, value: str) -> None:
 
 def set_ini_value(text: str, section: str, key: str, value: str) -> str:
     newline = "\r\n" if "\r\n" in text else "\n"
-    lines = text.splitlines()
+    lines = text.replace("\r\n", "\n").removesuffix("\n").split("\n")
     assignment = f"{key} = {value}"
     key_pattern = re.compile(rf"\s*{re.escape(key)}\s*[=:]", re.IGNORECASE)
     insert_at = None
     current_section = None
     for i, line in enumerate(lines):
         stripped = line.strip()
-        if stripped.startswith("[") and stripped.endswith("]"):
-            current_section = stripped[1:-1]
+        header = SECTION_PATTERN.match(stripped)
+        if header:
+            current_section = header.group(1)
         if current_section != section or not stripped or stripped[0] in ";#":
             continue
         if key_pattern.match(line):
