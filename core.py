@@ -91,6 +91,7 @@ OBS_TIMEOUT_S = 5
 OBS_STATE_GRACE_S = 10.0
 obs = None
 _obs_down_since = None
+_obs_messages = set()
 _window_missing = False
 base_height = 1080
 base_width = 1920
@@ -175,9 +176,11 @@ def _note_obs_failure(payload, message):
     now = time.monotonic()
     if _obs_down_since is None:
         _obs_down_since = now
-        print_with_time(message)
     elif now - _obs_down_since >= OBS_STATE_GRACE_S:
         payload['state'] = None
+    if message not in _obs_messages:
+        _obs_messages.add(message)
+        print_with_time(message)
 
 
 def _capture_obs(payload):
@@ -190,8 +193,9 @@ def _capture_obs(payload):
                 password=config.get('obs', 'password', fallback=''),
                 timeout=OBS_TIMEOUT_S,
             )
-        except Exception:
-            _note_obs_failure(payload, "Could not connect to OBS. Retrying...")
+        except Exception as e:
+            reason = str(e) or type(e).__name__
+            _note_obs_failure(payload, f"Could not connect to OBS: {reason}. Retrying...")
             return None
     try:
         response = obs.get_source_screenshot(
@@ -210,6 +214,7 @@ def _capture_obs(payload):
         return None
     if _obs_down_since is not None:
         _obs_down_since = None
+        _obs_messages.clear()
         print_with_time("OBS capture is working again.")
     return img
 

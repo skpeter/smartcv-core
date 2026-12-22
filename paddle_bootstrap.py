@@ -52,15 +52,17 @@ def ensure_paddle() -> None:
     _prepare_pdx_cache_home()
     gpu = detect_gpu()
     variant = pick_variant(gpu)
-    pkg_dir = _pkg_dir()
     py_tag = f"{sys.version_info.major}.{sys.version_info.minor}"
 
     if not getattr(sys, "frozen", False) and _site_paddle_ok(variant):
         return
 
-    _with_lock(pkg_dir.parent, lambda: _install_if_needed(
-        pkg_dir, variant, py_tag, gpu,
-    ))
+    def setup():
+        pkg_dir, chosen = _choose_install(_pkg_dir(), variant, py_tag, gpu)
+        _install_if_needed(pkg_dir, chosen, py_tag, gpu)
+        return pkg_dir, chosen
+
+    pkg_dir, variant = _with_lock(_pkg_dir().parent, setup)
     _activate(pkg_dir)
     _verify(variant)
 
@@ -77,6 +79,20 @@ def pick_variant(gpu: GpuInfo) -> str:
     if gpu.kind != "nvidia" or not _gpu_build_supports(gpu.compute):
         return "cpu"
     return "cu126"
+
+
+def _choose_install(
+    primary: Path, variant: str, py_tag: str, gpu: GpuInfo,
+) -> tuple[Path, str]:
+    if variant != "cpu" or _marker_ok(primary, "cpu", py_tag):
+        return primary, variant
+    marker = _read_marker(primary) or {}
+    if (gpu.compute is None and _gpu_build_supports(marker.get("compute"))
+            and _marker_ok(primary, "cu126", py_tag)):
+        return primary, "cu126"
+    if gpu.kind == "nvidia" or marker.get("variant") == "cu126":
+        return primary.with_name(primary.name + "-cpu"), "cpu"
+    return primary, "cpu"
 
 
 def _pkg_dir() -> Path:
@@ -128,13 +144,16 @@ def _read_marker(pkg_dir: Path) -> dict | None:
         return None
 
 
-def _write_marker(pkg_dir: Path, variant: str, py_tag: str) -> None:
+def _write_marker(
+    pkg_dir: Path, variant: str, py_tag: str, compute: float | None = None,
+) -> None:
     data = {
         "variant": variant,
         "paddle": PADDLE_VERSION,
         "py": py_tag,
         "platform": sys.platform,
         "rev": BOOTSTRAP_REV,
+        "compute": compute,
     }
     (pkg_dir / MARKER_NAME).write_text(json.dumps(data, indent=2), encoding="utf-8")
 
@@ -152,7 +171,7 @@ def _marker_ok(pkg_dir: Path, variant: str, py_tag: str) -> bool:
     return m.get("variant") == variant
 
 
-def _with_lock(parent: Path, fn) -> None:
+def _with_lock(parent: Path, fn):
     parent.mkdir(parents=True, exist_ok=True)
     lock = parent / LOCK_NAME
     if lock.exists():
@@ -172,7 +191,7 @@ def _with_lock(parent: Path, fn) -> None:
                 raise RuntimeError("Timed out waiting for PaddlePaddle setup lock")
             time.sleep(0.5)
     try:
-        fn()
+        return fn()
     finally:
         shutil.rmtree(lock, ignore_errors=True)
 
@@ -190,8 +209,11 @@ def _install_if_needed(
 ) -> None:
     paddle_dir = pkg_dir / "paddle"
     if _marker_ok(pkg_dir, variant, py_tag) and paddle_dir.is_dir():
+        compute = gpu.compute
+        if compute is None:
+            compute = (_read_marker(pkg_dir) or {}).get("compute")
         _install_wheels(pkg_dir, variant, repair=True)
-        _write_marker(pkg_dir, variant, py_tag)
+        _write_marker(pkg_dir, variant, py_tag, compute)
         return
     print("SmartCV first-time setup: installing PaddlePaddle (once, large download).")
     print(f"GPU: {gpu.reason}")
@@ -204,7 +226,7 @@ def _install_if_needed(
     staging.mkdir(parents=True)
     try:
         _install_wheels(staging, variant)
-        _write_marker(staging, variant, py_tag)
+        _write_marker(staging, variant, py_tag, gpu.compute)
         if pkg_dir.exists():
             shutil.rmtree(pkg_dir)
         staging.rename(pkg_dir)
