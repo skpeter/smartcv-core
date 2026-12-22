@@ -49,5 +49,62 @@ class MarkerTests(unittest.TestCase):
                     self.assertEqual(pb._marker_ok(pkg, wanted, "3.12"), keep)
 
 
+class ChooseInstallTests(unittest.TestCase):
+    def choose(self, installed, compute, gpu):
+        with tempfile.TemporaryDirectory() as folder:
+            primary = Path(folder) / "paddle"
+            primary.mkdir()
+            if installed:
+                pb._write_marker(primary, installed, "3.12", compute)
+            with patch.object(pb.sys, "platform", "win32"):
+                marker = pb._read_marker(primary)
+                if marker:
+                    marker["platform"] = "win32"
+                    (primary / pb.MARKER_NAME).write_text(json.dumps(marker), encoding="utf-8")
+                path, variant = pb._choose_install(primary, pb.pick_variant(gpu), "3.12", gpu)
+            return path.name, variant
+
+    def test_install_choice(self):
+        none = GpuInfo("none", "", None, None, "")
+        for installed, compute, gpu, expected in (
+                ("cu126", 8.6, nvidia(None), ("paddle", "cu126")),
+                ("cu126", 8.6, none, ("paddle", "cu126")),
+                ("cu126", None, nvidia(None), ("paddle-cpu", "cpu")),
+                ("cu126", 12.0, nvidia(None), ("paddle-cpu", "cpu")),
+                ("cu126", None, nvidia(12.0), ("paddle-cpu", "cpu")),
+                ("cu126", 8.6, nvidia(12.0), ("paddle-cpu", "cpu")),
+                ("cpu", 12.0, nvidia(12.0), ("paddle", "cpu")),
+                ("cpu", None, nvidia(8.6), ("paddle", "cu126")),
+                (None, None, nvidia(12.0), ("paddle-cpu", "cpu")),
+                (None, None, none, ("paddle", "cpu")),
+                (None, None, nvidia(8.6), ("paddle", "cu126"))):
+            with self.subTest(installed=installed, compute=compute, gpu=gpu):
+                self.assertEqual(self.choose(installed, compute, gpu), expected)
+
+    def test_failed_probe_keeps_the_recorded_compute(self):
+        with tempfile.TemporaryDirectory() as folder:
+            pkg = Path(folder)
+            (pkg / "paddle").mkdir()
+            pb._write_marker(pkg, "cu126", "3.12", 8.6)
+            with patch.object(pb, "_install_wheels"):
+                pb._install_if_needed(pkg, "cu126", "3.12", nvidia(None))
+            self.assertEqual(pb._read_marker(pkg)["compute"], 8.6)
+
+    def test_ensure_paddle_activates_the_chosen_folder(self):
+        with tempfile.TemporaryDirectory() as folder:
+            primary = Path(folder) / "paddle"
+            with patch.object(pb, "_pkg_dir", return_value=primary), \
+                    patch.object(pb, "detect_gpu", return_value=nvidia(12.0)), \
+                    patch.object(pb, "_site_paddle_ok", return_value=False), \
+                    patch.object(pb, "_install_wheels"), \
+                    patch.object(pb, "_prepare_pdx_cache_home"), \
+                    patch.object(pb, "_activate") as activate, \
+                    patch.object(pb, "_verify") as verify:
+                pb.ensure_paddle()
+            activate.assert_called_once_with(primary.with_name("paddle-cpu"))
+            verify.assert_called_once_with("cpu")
+            self.assertTrue((primary.with_name("paddle-cpu") / pb.MARKER_NAME).is_file())
+
+
 if __name__ == "__main__":
     unittest.main()
