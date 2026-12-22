@@ -4,8 +4,8 @@ import time
 import pygetwindow as gw
 import tkinter.font as tkFont
 import configparser
-config = configparser.ConfigParser()
-config.read('config.ini')
+config = configparser.ConfigParser(interpolation=None)
+config.read('config.ini', encoding='utf-8')
 pygame = None
 
 

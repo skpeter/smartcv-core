@@ -14,6 +14,11 @@ if __name__ == "__main__":
         from update import ensure_ca_bundle, maybe_update
     ensure_ca_bundle()
     maybe_update()
+    try:
+        from .ensure_config import run_first_time_setup
+    except ImportError:
+        from ensure_config import run_first_time_setup
+    run_first_time_setup()
     print("Initializing...")
     from core.core import main
     main()
@@ -70,8 +75,8 @@ import time
 
 ImageFile.LOAD_TRUNCATED_IMAGES = True
 
-config = configparser.ConfigParser()
-config.read('config.ini')
+config = configparser.ConfigParser(interpolation=None)
+config.read('config.ini', encoding='utf-8')
 processing_message = False
 reader = PaddleOCR(
     ocr_version="PP-OCRv6",
