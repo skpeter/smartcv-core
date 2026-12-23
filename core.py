@@ -8,6 +8,9 @@ if _parent_dir not in sys.path:
     sys.path.insert(0, _parent_dir)
 
 if __name__ == "__main__":
+    for _stream in (sys.stdout, sys.stderr):
+        if hasattr(_stream, "reconfigure"):
+            _stream.reconfigure(errors="replace")
     try:
         from .update import ensure_ca_bundle, maybe_update
     except ImportError:
